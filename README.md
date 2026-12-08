@@ -184,3 +184,7 @@ const cardController = mediaPool.create([
 ## License
 
 MIT
+
+---
+
+<strong>A Sabtain Ali Production</strong>
