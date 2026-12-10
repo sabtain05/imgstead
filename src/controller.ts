@@ -35,6 +35,17 @@ const DEFAULT_BACKOFF_FACTOR = 2;
 const DEFAULT_JITTER = 0.25;
 const DEFAULT_TIMEOUT_MS = 10000;
 
+type InFlightProbe = Promise<Omit<LoadedImageMeta, "fromCache">>;
+
+interface SharedInFlightProbe {
+  controller: AbortController;
+  promise: InFlightProbe;
+  consumers: number;
+  settled: boolean;
+}
+
+const sharedInFlightProbes = new WeakMap<InFlightProbe, SharedInFlightProbe>();
+
 interface InternalState {
   status: ImageStatus;
   activeSrc: string | null;
@@ -154,6 +165,80 @@ function raceWithTimeout<T>(
       }
       parentSignal.removeEventListener("abort", onParentAbort);
     });
+}
+
+function waitForSharedProbe(
+  shared: SharedInFlightProbe,
+  cache: ImageCache,
+  cacheKey: string,
+  signal: AbortSignal,
+  src: string,
+  sourceIndex: number,
+  attempt: number
+): InFlightProbe {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(
+        new ImageLoadError("ABORTED", `Image load aborted for ${src}`, {
+          src,
+          sourceIndex,
+          attempt,
+          retryable: false,
+        })
+      );
+      return;
+    }
+
+    shared.consumers += 1;
+    let settled = false;
+
+    const cleanup = (): void => {
+      signal.removeEventListener("abort", onAbort);
+    };
+
+    const release = (): void => {
+      cleanup();
+      shared.consumers -= 1;
+      if (shared.consumers === 0 && !shared.settled) {
+        if (cache.getInFlight(cacheKey) === shared.promise) {
+          cache.deleteInFlight(cacheKey);
+        }
+        shared.controller.abort();
+      }
+    };
+
+    const finish = (
+      result: { meta: Omit<LoadedImageMeta, "fromCache"> } | { error: unknown }
+    ): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      release();
+      if ("error" in result) {
+        reject(result.error);
+      } else {
+        resolve(result.meta);
+      }
+    };
+
+    const onAbort = (): void => {
+      finish({
+        error: new ImageLoadError("ABORTED", `Image load aborted for ${src}`, {
+          src,
+          sourceIndex,
+          attempt,
+          retryable: false,
+        }),
+      });
+    };
+
+    signal.addEventListener("abort", onAbort, { once: true });
+    shared.promise.then(
+      (meta) => finish({ meta }),
+      (error: unknown) => finish({ error })
+    );
+  });
 }
 
 export function createImageController(
@@ -330,19 +415,77 @@ export function createImageController(
       }
       const existing = cache.getInFlight(cacheKey);
       if (existing) {
-        const meta = await raceWithTimeout(
-          () => existing,
-          signal,
-          timeoutMs,
-          source.src,
-          sourceIndex,
-          attempt
-        );
+        const shared = sharedInFlightProbes.get(existing);
+        const meta = shared
+          ? await waitForSharedProbe(
+              shared,
+              cache,
+              cacheKey,
+              signal,
+              source.src,
+              sourceIndex,
+              attempt
+            )
+          : await raceWithTimeout(
+              () => existing,
+              signal,
+              timeoutMs,
+              source.src,
+              sourceIndex,
+              attempt
+            );
         return {
           ...meta,
           fromCache: false,
         };
       }
+    }
+
+    if (cache) {
+      const sharedController = new AbortController();
+      let shared: SharedInFlightProbe | undefined;
+      const promise = raceWithTimeout(
+        (attemptSignal) => loader(source, attemptSignal),
+        sharedController.signal,
+        timeoutMs,
+        source.src,
+        sourceIndex,
+        attempt
+      )
+        .then((meta) => {
+          cache.setLoaded(cacheKey, meta);
+          return meta;
+        })
+        .finally(() => {
+          if (!shared) {
+            return;
+          }
+          shared.settled = true;
+          if (cache.getInFlight(cacheKey) === promise) {
+            cache.deleteInFlight(cacheKey);
+          }
+        });
+      shared = {
+        controller: sharedController,
+        promise,
+        consumers: 0,
+        settled: false,
+      };
+      sharedInFlightProbes.set(promise, shared);
+      cache.setInFlight(cacheKey, promise);
+      const meta = await waitForSharedProbe(
+        shared,
+        cache,
+        cacheKey,
+        signal,
+        source.src,
+        sourceIndex,
+        attempt
+      );
+      return {
+        ...meta,
+        fromCache: false,
+      };
     }
 
     const workPromise = raceWithTimeout(
@@ -354,24 +497,11 @@ export function createImageController(
       attempt
     );
 
-    if (cache) {
-      cache.setInFlight(cacheKey, workPromise);
-    }
-
-    try {
-      const meta = await workPromise;
-      if (cache) {
-        cache.setLoaded(cacheKey, meta);
-      }
-      return {
-        ...meta,
-        fromCache: false,
-      };
-    } finally {
-      if (cache) {
-        cache.deleteInFlight(cacheKey);
-      }
-    }
+    const meta = await workPromise;
+    return {
+      ...meta,
+      fromCache: false,
+    };
   }
 
   async function runLoadPipeline(bypassFailureCache: boolean): Promise<ImageSnapshot> {

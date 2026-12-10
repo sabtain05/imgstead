@@ -468,6 +468,48 @@ test("deduplicates concurrent in-flight probes and serves instant sync cache hit
   cachedController.destroy();
 });
 
+test("keeps a shared probe alive when one controller aborts", async () => {
+  let loaderCalls = 0;
+  let resolveProbe;
+
+  const loader = (_source, signal) => {
+    loaderCalls += 1;
+    return new Promise((resolve, reject) => {
+      resolveProbe = () =>
+        resolve({
+          src: "https://cdn.example.com/shared.png",
+          naturalWidth: 256,
+          naturalHeight: 256,
+          aspectRatio: 1,
+        });
+      signal.addEventListener("abort", () => reject(new Error("aborted")), {
+        once: true,
+      });
+    });
+  };
+
+  const pool = createImagePool({ loader, retries: 0 });
+  const first = pool.create(["https://cdn.example.com/shared.png"]);
+  const second = pool.create(["https://cdn.example.com/shared.png"]);
+
+  const firstLoad = first.load();
+  const secondLoad = second.load();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(loaderCalls, 1);
+
+  first.abort();
+  resolveProbe();
+
+  const [firstSnap, secondSnap] = await Promise.all([firstLoad, secondLoad]);
+  assert.equal(firstSnap.status, "idle");
+  assert.equal(secondSnap.status, "loaded");
+  assert.equal(secondSnap.activeSrc, "https://cdn.example.com/shared.png");
+  assert.equal(loaderCalls, 1);
+
+  first.destroy();
+  second.destroy();
+});
+
 test("evicts oldest entries in bounded LRU cache", () => {
   const cache = createImageCache({ maxEntries: 2 });
   cache.setLoaded("a", {
